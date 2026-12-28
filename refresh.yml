@@ -1,0 +1,106 @@
+# Runs refresh_worker.py of the private coffee-feed repo on a GitHub runner of THIS public repo, so the minutes are free.
+# The app code is cloned with a read-only token and never committed here.
+#
+# Logs of a public repo are public: the job prints ONE line without any price. No artifacts, no pull_request trigger
+# (forks never see the secrets), GITHUB_TOKEN has no permissions.
+name: refresh
+
+on:
+  schedule:
+    - cron: "17,47 * * * *"
+  workflow_dispatch: # by hand, or from cron-job.org
+
+permissions: {}
+
+concurrency:
+  group: refresh
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    if: github.event.repository.fork == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - name: Get the app (private)
+        env:
+          APP_GIT_URL: ${{ secrets.APP_GIT_URL }} # https://USER:TOKEN@gitlab.com/... or @github.com/...
+          APP_REF: ${{ vars.APP_REF || 'main' }}
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          url=$(printf %s "$APP_GIT_URL" | tr -d '[:space:]') # a pasted secret often ends with a line break
+          case "$url" in
+            "") fail "The secret APP_GIT_URL is missing" ;;
+            https://*:*@*/*) ;;
+            *) fail "APP_GIT_URL must look like https://USER:TOKEN@gitlab.com/GROUP/coffee-feed.git, without quotes or 'git clone'" ;;
+          esac
+          case "$url" in *:TOKEN@* | *TEN_NHOM* | */GROUP/*) fail "APP_GIT_URL still contains a placeholder: put in the real token and group" ;; esac
+          # The log is public: name the kind of problem only, never git's own message, which can contain the address.
+          if ! GIT_TERMINAL_PROMPT=0 LC_ALL=C git clone -q --depth 1 --branch "$APP_REF" "$url" app > /dev/null 2> "$RUNNER_TEMP/git.log"; then
+            why=$(cat "$RUNNER_TEMP/git.log"); rm -f "$RUNNER_TEMP/git.log"
+            case "$why" in
+              *"Remote branch"*"not found"*) fail "BRANCH: signed in, but the branch does not exist. Set the variable APP_REF to the default branch" ;;
+              *"Access denied"* | *"Authentication failed"* | *"could not read"* | *"error: 401"* | *"error: 403"*) fail "TOKEN: sign-in refused. Wrong user name or token, token expired or revoked, no read_repository scope, or a token of another project" ;;
+              *"not found"* | *"could not be found"* | *"error: 404"*) fail "ADDRESS: no such repository for this token. Check the group and repository name" ;;
+              *"Could not resolve host"* | *"URL rejected"* | *"Malformed"* | *"Port number"*) fail "ADDRESS: the host name or the format of the address is wrong" ;;
+              *) fail "The app could not be cloned for another reason, for example the Git server is down. Try again later" ;;
+            esac
+          fi
+          rm -f "$RUNNER_TEMP/git.log"
+          git -C app remote remove origin
+          worker=$(find app -maxdepth 2 -name refresh_worker.py | head -1)
+          if [ -z "$worker" ]; then echo "::error::refresh_worker.py was not found in the app"; exit 1; fi
+          echo "APP_DIR=$(dirname "$worker")" >> "$GITHUB_ENV"
+
+      - name: Install
+        run: pip install -q --disable-pip-version-check -r "$APP_DIR/requirements-worker.txt" > /dev/null 2>&1
+
+      - name: Refresh
+        env:
+          REDIS_URL: ${{ secrets.REDIS_URL }}
+          CACHE_TTL_SECONDS: "86400"
+          WORKER_ATTEMPTS: "2"
+          WORKER_RETRY_WAIT_SECONDS: "20"
+          CEPEA_LICENSED: ${{ vars.CEPEA_LICENSED || 'false' }}
+          CEPEA_AUTOMATED_ACCESS: ${{ vars.CEPEA_AUTOMATED_ACCESS || 'false' }}
+          LLM_ENABLED: ${{ vars.LLM_ENABLED || 'false' }}
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          ARCHIVE_S3_ENDPOINT: ${{ secrets.ARCHIVE_S3_ENDPOINT }}
+          ARCHIVE_S3_BUCKET: ${{ secrets.ARCHIVE_S3_BUCKET }}
+          ARCHIVE_S3_ACCESS_KEY_ID: ${{ secrets.ARCHIVE_S3_ACCESS_KEY_ID }}
+          ARCHIVE_S3_SECRET_ACCESS_KEY: ${{ secrets.ARCHIVE_S3_SECRET_ACCESS_KEY }}
+        run: |
+          log="$RUNNER_TEMP/run.log"
+          code=0
+          (cd "$APP_DIR" && python refresh_worker.py) > "$log" 2>&1 || code=$?
+          python3 - "$log" "$code" <<'PY'
+          import json, os, sys
+
+          text = open(sys.argv[1], errors="replace").read()
+          summary, archive = {}, "-"
+          for line in text.splitlines():
+              brace = line.find("{")
+              if brace >= 0 and '"quotes_ok"' in line:
+                  try:
+                      summary = json.loads(line[brace:])
+                  except ValueError:
+                      pass
+              if "(archive): " in line:
+                  archive = line.rsplit("(archive): ", 1)[1].split(":")[0].strip()
+          status = {"0": "ok", "1": "not_enough_data", "2": "redis_error"}.get(sys.argv[2], "error")
+          if not summary:  # the worker stopped before it had read anything
+              status = "error"
+              print("::error::The worker did not start" + ("" if os.environ.get("REDIS_URL") else ": the secret REDIS_URL is missing"))
+          has = lambda name: "yes" if summary.get(name) else "no"
+          print("status=%s quotes=%s missing=%s farmgate=%s brazil=%s weather=%s archive=%s sites=%s%s" % (
+              status, ",".join(summary.get("quotes_ok") or []) or "-", ",".join(summary.get("quotes_unavailable") or []) or "-",
+              has("farmgate_survey_date"), has("cepea_dates"), has("weather_ok"), archive,
+              summary.get("press_read", "-"), "".join(" (%s: %s)" % item for item in (summary.get("press_problems") or {}).items())))
+          PY
+          rm -f "$log"
+          exit "$code"
