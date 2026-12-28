@@ -6,8 +6,7 @@
 name: refresh
 
 on:
-  schedule:
-    - cron: "17,47 * * * *"
+  
   workflow_dispatch: # by hand, or from cron-job.org
 
 permissions: {}
