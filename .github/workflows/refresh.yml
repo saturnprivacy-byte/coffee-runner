@@ -31,10 +31,26 @@ jobs:
           APP_GIT_URL: ${{ secrets.APP_GIT_URL }} # https://USER:TOKEN@gitlab.com/... or @github.com/...
           APP_REF: ${{ vars.APP_REF || 'main' }}
         run: |
-          if [ -z "$APP_GIT_URL" ]; then echo "::error::The secret APP_GIT_URL is missing"; exit 1; fi
-          if ! git clone -q --depth 1 --branch "$APP_REF" "$APP_GIT_URL" app > /dev/null 2>&1; then
-            echo "::error::The app could not be cloned: check APP_GIT_URL (address, token, expiry) and the branch"; exit 1
+          fail() { echo "::error::$1"; exit 1; }
+          url=$(printf %s "$APP_GIT_URL" | tr -d '[:space:]') # a pasted secret often ends with a line break
+          case "$url" in
+            "") fail "The secret APP_GIT_URL is missing" ;;
+            https://*:*@*/*) ;;
+            *) fail "APP_GIT_URL must look like https://USER:TOKEN@gitlab.com/GROUP/coffee-feed.git, without quotes or 'git clone'" ;;
+          esac
+          case "$url" in *:TOKEN@* | *TEN_NHOM* | */GROUP/*) fail "APP_GIT_URL still contains a placeholder: put in the real token and group" ;; esac
+          # The log is public: name the kind of problem only, never git's own message, which can contain the address.
+          if ! GIT_TERMINAL_PROMPT=0 LC_ALL=C git clone -q --depth 1 --branch "$APP_REF" "$url" app > /dev/null 2> "$RUNNER_TEMP/git.log"; then
+            why=$(cat "$RUNNER_TEMP/git.log"); rm -f "$RUNNER_TEMP/git.log"
+            case "$why" in
+              *"Remote branch"*"not found"*) fail "BRANCH: signed in, but the branch does not exist. Set the variable APP_REF to the default branch" ;;
+              *"Access denied"* | *"Authentication failed"* | *"could not read"* | *"error: 401"* | *"error: 403"*) fail "TOKEN: sign-in refused. Wrong user name or token, token expired or revoked, no read_repository scope, or a token of another project" ;;
+              *"not found"* | *"could not be found"* | *"error: 404"*) fail "ADDRESS: no such repository for this token. Check the group and repository name" ;;
+              *"Could not resolve host"* | *"URL rejected"* | *"Malformed"* | *"Port number"*) fail "ADDRESS: the host name or the format of the address is wrong" ;;
+              *) fail "The app could not be cloned for another reason, for example the Git server is down. Try again later" ;;
+            esac
           fi
+          rm -f "$RUNNER_TEMP/git.log"
           git -C app remote remove origin
           worker=$(find app -maxdepth 2 -name refresh_worker.py | head -1)
           if [ -z "$worker" ]; then echo "::error::refresh_worker.py was not found in the app"; exit 1; fi
